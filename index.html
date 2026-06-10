@@ -1,0 +1,990 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <meta name="mobile-web-app-capable" content="yes">
+    <title>Atraxeel - Argus-Inspired WebXR Physics Demo</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        html,
+        body {
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background: #0a0a0f;
+            font-family: 'Courier New', monospace;
+        }
+        #loading {
+            position: fixed;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            color: #ff2d95;
+            font-size: 1.2em;
+            z-index: 100;
+            pointer-events: none;
+            text-shadow: 0 0 20px #ff2d95;
+            letter-spacing: 0.15em;
+            animation: pulse 1.5s ease-in-out infinite;
+        }
+        @keyframes pulse {
+            0%,
+            100% {
+                opacity: 1;
+            }
+            50% {
+                opacity: 0.3;
+            }
+        }
+    </style>
+</head>
+<body>
+    <div id="loading">ATRAXEEL // INITIALIZING</div>
+
+    <!-- A-Frame & Physics System -->
+    <script src="https://aframe.io/releases/1.3.0/aframe.min.js">
+    </script>
+    <script src="https://cdn.jsdelivr.net/npm/aframe-physics-system@4.0.1/dist/aframe-physics-system.min.js">
+    </script>
+
+    <script>
+        // ─────────────────────────────────────
+        // DODECAHEDRON GEOMETRY COMPUTATION
+        // ─────────────────────────────────────
+        const PHI = (1 + Math.sqrt(5)) / 2; // Golden ratio ~1.618034
+        const INV_PHI = 1 / PHI; // ~0.618034
+        const CORE_RADIUS = 1.5; // Radius of the dodecahedron circumsphere
+
+        // Raw dodecahedron vertices on unit sphere (20 vertices)
+        function getDodecahedronVerticesRaw() {
+            const v = [];
+            // 8 vertices: all sign combinations of (±1, ±1, ±1)
+            for (let x = -1; x <= 1; x += 2)
+                for (let y = -1; y <= 1; y += 2)
+                    for (let z = -1; z <= 1; z += 2)
+                        v.push({ x, y, z });
+            // 4 vertices: (0, ±φ, ±1/φ)
+            for (let s1 = -1; s1 <= 1; s1 += 2)
+                for (let s2 = -1; s2 <= 1; s2 += 2)
+                    v.push({ x: 0, y: s1 * PHI, z: s2 * INV_PHI });
+            // 4 vertices: (±1/φ, 0, ±φ)
+            for (let s1 = -1; s1 <= 1; s1 += 2)
+                for (let s2 = -1; s2 <= 1; s2 += 2)
+                    v.push({ x: s1 * INV_PHI, y: 0, z: s2 * PHI });
+            // 4 vertices: (±φ, ±1/φ, 0)
+            for (let s1 = -1; s1 <= 1; s1 += 2)
+                for (let s2 = -1; s2 <= 1; s2 += 2)
+                    v.push({ x: s1 * PHI, y: s2 * INV_PHI, z: 0 });
+            return v;
+        }
+
+        // Normalize and scale vertices to CORE_RADIUS
+        function getDodecahedronVertices() {
+            const raw = getDodecahedronVerticesRaw();
+            return raw.map(v => {
+                const len = Math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+                const scale = CORE_RADIUS / len;
+                return { x: v.x * scale, y: v.y * scale, z: v.z * scale };
+            });
+        }
+
+        // Compute edges: pairs of vertices at the minimum non-zero distance
+        function getDodecahedronEdges(vertices) {
+            const n = vertices.length;
+            const pairs = [];
+            let minDistSq = Infinity;
+
+            // Find minimum squared distance
+            for (let i = 0; i < n; i++) {
+                for (let j = i + 1; j < n; j++) {
+                    const dx = vertices[i].x - vertices[j].x;
+                    const dy = vertices[i].y - vertices[j].y;
+                    const dz = vertices[i].z - vertices[j].z;
+                    const distSq = dx * dx + dy * dy + dz * dz;
+                    if (distSq < minDistSq && distSq > 1e-6) {
+                        minDistSq = distSq;
+                    }
+                }
+            }
+
+            // Collect all pairs at that distance (with tolerance)
+            const tol = minDistSq * 1.05;
+            for (let i = 0; i < n; i++) {
+                for (let j = i + 1; j < n; j++) {
+                    const dx = vertices[i].x - vertices[j].x;
+                    const dy = vertices[i].y - vertices[j].y;
+                    const dz = vertices[i].z - vertices[j].z;
+                    const distSq = dx * dx + dy * dy + dz * dz;
+                    if (distSq <= tol) {
+                        pairs.push({ i, j, dist: Math.sqrt(distSq) });
+                    }
+                }
+            }
+            return pairs; // Should be exactly 30 edges
+        }
+
+        // ─────────────────────────────────────
+        // CANVAS TEXTURE: NEON PURPLE GRID
+        // ─────────────────────────────────────
+        function createGridTexture(size = 512, gridSpacing = 32, lineWidth = 2) {
+            const canvas = document.createElement('canvas');
+            canvas.width = size;
+            canvas.height = size;
+            const ctx = canvas.getContext('2d');
+
+            // Deep charcoal background
+            ctx.fillStyle = '#111118';
+            ctx.fillRect(0, 0, size, size);
+
+            // Neon purple grid lines
+            ctx.strokeStyle = '#b026ff';
+            ctx.lineWidth = lineWidth;
+            ctx.globalAlpha = 0.7;
+
+            for (let x = gridSpacing; x < size; x += gridSpacing) {
+                ctx.beginPath();
+                ctx.moveTo(x, 0);
+                ctx.lineTo(x, size);
+                ctx.stroke();
+            }
+            for (let y = gridSpacing; y < size; y += gridSpacing) {
+                ctx.beginPath();
+                ctx.moveTo(0, y);
+                ctx.lineTo(size, y);
+                ctx.stroke();
+            }
+
+            // Brighter intersection dots
+            ctx.fillStyle = '#d066ff';
+            ctx.globalAlpha = 0.9;
+            for (let x = gridSpacing; x < size; x += gridSpacing) {
+                for (let y = gridSpacing; y < size; y += gridSpacing) {
+                    ctx.beginPath();
+                    ctx.arc(x, y, lineWidth * 1.8, 0, Math.PI * 2);
+                    ctx.fill();
+                }
+            }
+
+            return new THREE.CanvasTexture(canvas);
+        }
+
+        const gridTexture = createGridTexture();
+
+        // ─────────────────────────────────────
+        // A-FRAME COMPONENT: ATRAXEEL BUILDER
+        // Constructs the entire robot geometry
+        // ─────────────────────────────────────
+        AFRAME.registerComponent('atraxeel-builder', {
+            init: function() {
+                const el = this.el;
+                const vertices = getDodecahedronVertices();
+                const edges = getDodecahedronEdges(vertices);
+
+                // Create the dodecahedron wireframe
+                const wireframeGroup = document.createElement('a-entity');
+                wireframeGroup.id = 'wireframe-group';
+
+                edges.forEach((edge) => {
+                    const va = vertices[edge.i];
+                    const vb = vertices[edge.j];
+                    const midX = (va.x + vb.x) / 2;
+                    const midY = (va.y + vb.y) / 2;
+                    const midZ = (va.z + vb.z) / 2;
+                    const dx = vb.x - va.x;
+                    const dy = vb.y - va.y;
+                    const dz = vb.z - va.z;
+                    const length = edge.dist;
+
+                    // Create thin cylinder for wireframe edge
+                    const cyl = document.createElement('a-cylinder');
+                    cyl.setAttribute('position', `${midX} ${midY} ${midZ}`);
+                    cyl.setAttribute('radius', '0.025');
+                    cyl.setAttribute('height', length.toFixed(4));
+                    cyl.setAttribute('material',
+                        'color: #bcc0c8; metalness: 0.9; roughness: 0.3; emissive: #1a1a25; emissiveIntensity: 0.3');
+                    cyl.setAttribute('segments-radial', '6');
+                    cyl.setAttribute('segments-height', '1');
+
+                    // Orient cylinder along edge direction
+                    const dir = new THREE.Vector3(dx, dy, dz).normalize();
+                    const yAxis = new THREE.Vector3(0, 1, 0);
+                    const quat = new THREE.Quaternion().setFromUnitVectors(yAxis, dir);
+                    cyl.setAttribute('rotation', {
+                        x: THREE.MathUtils.radToDeg(Math.asin(
+                            Math.min(1, Math.max(-1, 2 * quat.x * quat.w - 2 * quat.y * quat.z))
+                        )),
+                        y: THREE.MathUtils.radToDeg(Math.atan2(
+                            2 * quat.x * quat.z + 2 * quat.y * quat.w,
+                            1 - 2 * quat.z * quat.z - 2 * quat.y * quat.y
+                        )),
+                        z: THREE.MathUtils.radToDeg(Math.asin(
+                            Math.min(1, Math.max(-1, 2 * quat.x * quat.y - 2 * quat.z * quat.w))
+                        )),
+                    });
+                    // Fix rotation using object3D directly after append
+                    cyl._quatRotation = quat;
+                    wireframeGroup.appendChild(cyl);
+                });
+
+                el.appendChild(wireframeGroup);
+
+                // Fix wireframe cylinder rotations using object3D
+                setTimeout(() => {
+                    const children = wireframeGroup.children;
+                    for (let i = 0; i < children.length; i++) {
+                        const childEl = children[i];
+                        if (childEl._quatRotation && childEl.object3D) {
+                            childEl.object3D.quaternion.copy(childEl._quatRotation);
+                        }
+                    }
+                }, 50);
+
+                // Create the glowing reactor core sphere
+                const coreSphere = document.createElement('a-sphere');
+                coreSphere.setAttribute('position', '0 0 0');
+                coreSphere.setAttribute('radius', '0.85');
+                coreSphere.setAttribute('material',
+                    'color: #00aaff; emissive: #0066ff; emissiveIntensity: 1.2; metalness: 0.1; roughness: 0.2');
+                coreSphere.setAttribute('segments-width', '16');
+                coreSphere.setAttribute('segments-height', '12');
+                el.appendChild(coreSphere);
+
+                // Inner bright point light for glow
+                const pointLight = document.createElement('a-light');
+                pointLight.setAttribute('type', 'point');
+                pointLight.setAttribute('color', '#4499ff');
+                pointLight.setAttribute('intensity', '1.5');
+                pointLight.setAttribute('distance', '4');
+                pointLight.setAttribute('position', '0 0 0');
+                el.appendChild(pointLight);
+
+                // Create 20 telescoping piston legs
+                this.legEntities = [];
+                this.legDirections = [];
+
+                vertices.forEach((v, index) => {
+                    const legGroup = document.createElement('a-entity');
+                    legGroup.classList.add('leg-group');
+                    legGroup.setAttribute('data-leg-index', index);
+
+                    // Position at vertex
+                    legGroup.setAttribute('position', `${v.x} ${v.y} ${v.z}`);
+
+                    // Compute rotation to align Y-axis with outward radial direction
+                    const dir = new THREE.Vector3(v.x, v.y, v.z).normalize();
+                    const yAxis = new THREE.Vector3(0, 1, 0);
+                    const quat = new THREE.Quaternion().setFromUnitVectors(yAxis, dir);
+
+                    // Store for later rotation fix
+                    legGroup._quatRotation = quat;
+                    legGroup._direction = dir.clone();
+
+                    // Section 1: Base piston (metallic gray, widest)
+                    const sec1 = document.createElement('a-cylinder');
+                    sec1.setAttribute('position', '0 0.22 0');
+                    sec1.setAttribute('radius', '0.10');
+                    sec1.setAttribute('height', '0.44');
+                    sec1.setAttribute('material',
+                        'color: #8899aa; metalness: 0.85; roughness: 0.25; emissive: #0a0a15; emissiveIntensity: 0.2');
+                    sec1.setAttribute('segments-radial', '8');
+                    legGroup.appendChild(sec1);
+
+                    // Section 2: Middle piston (neon pink)
+                    const sec2 = document.createElement('a-cylinder');
+                    sec2.setAttribute('position', '0 0.60 0');
+                    sec2.setAttribute('radius', '0.07');
+                    sec2.setAttribute('height', '0.38');
+                    sec2.setAttribute('material',
+                        'color: #ff2d95; metalness: 0.3; roughness: 0.3; emissive: #ff0055; emissiveIntensity: 0.7');
+                    sec2.setAttribute('segments-radial', '8');
+                    legGroup.appendChild(sec2);
+
+                    // Section 3: Tip piston (metallic gray, narrowest)
+                    const sec3 = document.createElement('a-cylinder');
+                    sec3.setAttribute('position', '0 0.92 0');
+                    sec3.setAttribute('radius', '0.04');
+                    sec3.setAttribute('height', '0.30');
+                    sec3.setAttribute('material',
+                        'color: #8899aa; metalness: 0.85; roughness: 0.25; emissive: #0a0a15; emissiveIntensity: 0.2');
+                    sec3.setAttribute('segments-radial', '6');
+                    legGroup.appendChild(sec3);
+
+                    // Tip cap (tiny sphere)
+                    const tipCap = document.createElement('a-sphere');
+                    tipCap.setAttribute('position', '0 1.08 0');
+                    tipCap.setAttribute('radius', '0.045');
+                    tipCap.setAttribute('material',
+                        'color: #ff2d95; metalness: 0.4; roughness: 0.2; emissive: #ff0055; emissiveIntensity: 0.6');
+                    tipCap.setAttribute('segments-width', '6');
+                    tipCap.setAttribute('segments-height', '4');
+                    legGroup.appendChild(tipCap);
+
+                    el.appendChild(legGroup);
+                    this.legEntities.push(legGroup);
+                    this.legDirections.push(dir.clone());
+                });
+
+                // Fix leg rotations after append
+                setTimeout(() => {
+                    this.legEntities.forEach(leg => {
+                        if (leg._quatRotation && leg.object3D) {
+                            leg.object3D.quaternion.copy(leg._quatRotation);
+                        }
+                    });
+                }, 60);
+
+                // Store data for solver
+                this.vertices = vertices;
+                this.edges = edges;
+                el._atraxeelData = {
+                    vertices: vertices,
+                    legDirections: this.legDirections,
+                    legEntities: this.legEntities,
+                };
+            },
+        });
+
+        // ─────────────────────────────────────
+        // A-FRAME COMPONENT: FORCE VISUALIZER
+        // Manages pool of electric yellow force lines
+        // ─────────────────────────────────────
+        AFRAME.registerComponent('force-visualizer', {
+            schema: {
+                poolSize: { default: 12 },
+                lineColor: { default: '#ffee00' },
+                fadeDuration: { default: 180 },
+            },
+            init: function() {
+                this.pool = [];
+                this.poolIndex = 0;
+                this.activeLines = [];
+
+                // Create line entity pool
+                for (let i = 0; i < this.data.poolSize; i++) {
+                    const lineEl = document.createElement('a-entity');
+                    lineEl.setAttribute('line', {
+                        start: '0 0 0',
+                        end: '0 0.1 0',
+                        color: this.data.lineColor,
+                        opacity: '0',
+                    });
+                    lineEl.setAttribute('visible', 'false');
+                    lineEl.object3D.visible = false;
+                    this.el.sceneEl.appendChild(lineEl);
+                    this.pool.push({
+                        el: lineEl,
+                        active: false,
+                        spawnTime: 0,
+                    });
+                }
+            },
+            showForce: function(worldOrigin, worldDirection, magnitude, timestamp) {
+                // Get next available line from pool
+                const startIdx = this.poolIndex;
+                let found = null;
+                for (let i = 0; i < this.pool.length; i++) {
+                    const idx = (startIdx + i) % this.pool.length;
+                    if (!this.pool[idx].active || (timestamp - this.pool[idx].spawnTime) > this.data.fadeDuration) {
+                        found = this.pool[idx];
+                        this.poolIndex = (idx + 1) % this.pool.length;
+                        break;
+                    }
+                }
+                if (!found) {
+                    // All busy, override oldest
+                    let oldest = this.pool[0];
+                    let oldestTime = this.pool[0].spawnTime;
+                    for (let i = 1; i < this.pool.length; i++) {
+                        if (this.pool[i].spawnTime < oldestTime) {
+                            oldest = this.pool[i];
+                            oldestTime = this.pool[i].spawnTime;
+                        }
+                    }
+                    found = oldest;
+                }
+
+                const lineLen = Math.min(magnitude * 0.25, 1.2);
+                const endPoint = new THREE.Vector3().copy(worldDirection).multiplyScalar(lineLen).add(worldOrigin);
+
+                found.el.setAttribute('line', {
+                    start: `${worldOrigin.x} ${worldOrigin.y} ${worldOrigin.z}`,
+                    end: `${endPoint.x} ${endPoint.y} ${endPoint.z}`,
+                    color: this.data.lineColor,
+                    opacity: '0.9',
+                });
+                found.el.setAttribute('visible', 'true');
+                found.el.object3D.visible = true;
+                found.active = true;
+                found.spawnTime = timestamp;
+                this.activeLines.push(found);
+            },
+            tick: function(time, delta) {
+                // Fade out old lines
+                const now = time;
+                for (let i = this.activeLines.length - 1; i >= 0; i--) {
+                    const line = this.activeLines[i];
+                    const age = now - line.spawnTime;
+                    if (age > this.data.fadeDuration) {
+                        line.el.setAttribute('line', { opacity: '0' });
+                        line.el.setAttribute('visible', 'false');
+                        line.el.object3D.visible = false;
+                        line.active = false;
+                        this.activeLines.splice(i, 1);
+                    } else {
+                        const alpha = 0.9 * (1 - age / this.data.fadeDuration);
+                        line.el.setAttribute('line', { opacity: alpha.toFixed(3) });
+                    }
+                }
+            },
+        });
+
+        // ─────────────────────────────────────
+        // A-FRAME COMPONENT: ATRAXEEL SOLVER
+        // Procedural leg adaptation + omnidirectional physics
+        // ─────────────────────────────────────
+        AFRAME.registerComponent('atraxeel-solver', {
+            schema: {
+                legReach: { default: 3.4 }, // Max raycast distance from core
+                activeThreshold: { default: 2.9 }, // Leg "active" if surface closer than this
+                forceStrength: { default: 14.0 }, // Base impulse strength
+                dampingZone: { default: 0.6 }, // Transition zone for smooth force ramp
+                rayInterval: { default: 1 }, // Raycast every N frames (1 = every frame)
+            },
+            init: function() {
+                this.raycaster = new THREE.Raycaster();
+                this.raycaster.far = this.data.legReach;
+                this.terrainMeshes = [];
+                this.frameCount = 0;
+                this.lastForceTimes = [];
+                this.cachedWorldPos = new THREE.Vector3();
+                this.cachedWorldQuat = new THREE.Quaternion();
+                this.tempDir = new THREE.Vector3();
+                this.tempHitPoint = new THREE.Vector3();
+
+                // Get force visualizer reference
+                this.forceViz = this.el.sceneEl.querySelector('[force-visualizer]')?.components['force-visualizer'];
+
+                // Wait for atraxeel data
+                this._waitForData();
+            },
+            _waitForData: function() {
+                if (this.el._atraxeelData) {
+                    this._setupDirections();
+                    return;
+                }
+                setTimeout(() => this._waitForData(), 100);
+            },
+            _setupDirections: function() {
+                const data = this.el._atraxeelData;
+                this.localDirections = data.legDirections.map(d => d.clone());
+                this.legCount = this.localDirections.length;
+                this.lastForceTimes = new Array(this.legCount).fill(0);
+                this._collectTerrainMeshes();
+            },
+            _collectTerrainMeshes: function() {
+                // Collect meshes from ground, ramps, and dynamic cubes
+                this.terrainMeshes = [];
+                const scene = this.el.sceneEl;
+
+                const collectMesh = (el) => {
+                    if (el.object3D && el !== this.el) {
+                        el.object3D.traverse((child) => {
+                            if (child.isMesh && !this.terrainMeshes.includes(child)) {
+                                // Exclude robot's own meshes
+                                let isRobotPart = false;
+                                let parent = child;
+                                while (parent) {
+                                    if (parent === this.el.object3D) { isRobotPart = true; break; }
+                                    parent = parent.parent;
+                                }
+                                if (!isRobotPart) {
+                                    this.terrainMeshes.push(child);
+                                }
+                            }
+                        });
+                    }
+                };
+
+                // Ground
+                const ground = scene.querySelector('#ground-plane');
+                if (ground) collectMesh(ground);
+                // Ramps
+                const ramps = scene.querySelectorAll('.ramp');
+                ramps.forEach(r => collectMesh(r));
+                // Cubes
+                const cubes = scene.querySelectorAll('.dynamic-cube');
+                cubes.forEach(c => collectMesh(c));
+
+                // Also periodically refresh (cubes move)
+                this._meshRefreshCounter = 0;
+            },
+            _refreshTerrainMeshes: function() {
+                this._meshRefreshCounter = (this._meshRefreshCounter || 0) + 1;
+                if (this._meshRefreshCounter > 30) {
+                    // Refresh every ~0.4s at 72fps
+                    this._collectTerrainMeshes();
+                }
+            },
+            tick: function(time, delta) {
+                if (!this.el.body || !this.localDirections || this.localDirections.length === 0) return;
+
+                this.frameCount++;
+                if (this.frameCount % this.data.rayInterval !== 0) return;
+
+                this._refreshTerrainMeshes();
+                if (this.terrainMeshes.length === 0) return;
+
+                const body = this.el.body;
+                const dt = Math.min(delta / 1000, 0.033); // Clamp delta
+
+                // Get world transform
+                this.el.object3D.getWorldPosition(this.cachedWorldPos);
+                this.el.object3D.getWorldQuaternion(this.cachedWorldQuat);
+
+                const activeCount = { count: 0 };
+                const threshold = this.data.activeThreshold;
+                const strength = this.data.forceStrength;
+                const damping = this.data.dampingZone;
+                const reach = this.data.legReach;
+
+                for (let i = 0; i < this.legCount; i++) {
+                    // Transform local direction to world space
+                    this.tempDir.copy(this.localDirections[i]).applyQuaternion(this.cachedWorldQuat);
+
+                    // Raycast from core in leg direction
+                    this.raycaster.set(this.cachedWorldPos, this.tempDir);
+                    this.raycaster.far = reach;
+                    const hits = this.raycaster.intersectObjects(this.terrainMeshes, false);
+
+                    if (hits.length > 0) {
+                        const hit = hits[0];
+                        const distance = hit.distance;
+
+                        if (distance < threshold) {
+                            activeCount.count++;
+
+                            // Force magnitude: ramps up as surface gets closer
+                            const t = Math.max(0, (threshold - distance) / damping);
+                            const forceMag = strength * t * t; // Quadratic ramp
+                            const clampedForce = Math.min(forceMag, strength * 1.5);
+
+                            // Force direction: away from surface (along normal)
+                            const normal = hit.face.normal.clone();
+                            // Ensure normal points generally away from core
+                            if (normal.dot(this.tempDir) > 0) {
+                                normal.negate();
+                            }
+                            const forceDir = normal.clone().negate(); // Push away from surface
+
+                            // Apply impulse at the contact point (in world space)
+                            const contactWorld = this.tempHitPoint.copy(hit.point);
+                            const impulse = forceDir.clone().multiplyScalar(clampedForce * dt * 60); // Scale to ~60fps equivalent
+
+                            try {
+                                body.applyImpulse(
+                                    new CANNON.Vec3(impulse.x, impulse.y, impulse.z),
+                                    new CANNON.Vec3(
+                                        contactWorld.x - this.cachedWorldPos.x,
+                                        contactWorld.y - this.cachedWorldPos.y,
+                                        contactWorld.z - this.cachedWorldPos.z,
+                                    ),
+                                );
+                            } catch (e) {
+                                // Body may not be ready
+                            }
+
+                            // Visual force feedback (throttled per leg)
+                            if (this.forceViz && (time - (this.lastForceTimes[i] || 0)) > 60) {
+                                this.lastForceTimes[i] = time;
+                                this.forceViz.showForce(contactWorld, forceDir, clampedForce * 0.15, time);
+                            }
+                        }
+                    }
+                }
+
+                // Store active count for potential debugging
+                this._lastActiveCount = activeCount.count;
+            },
+        });
+
+        // ─────────────────────────────────────
+        // A-FRAME COMPONENT: PRESENTER CONTROL
+        // Thumbstick-driven lateral force
+        // ─────────────────────────────────────
+        AFRAME.registerComponent('presenter-control', {
+            schema: {
+                forceStrength: { default: 10.0 },
+                deadzone: { default: 0.15 },
+            },
+            init: function() {
+                this.thumbX = 0;
+                this.thumbY = 0;
+                this.cameraEl = this.el.sceneEl.querySelector('[camera]') ||
+                    this.el.sceneEl.camera?.el;
+                this._bindGamepad();
+            },
+            _bindGamepad: function() {
+                // Poll gamepad API each frame via tick
+                this._gamepadChecked = false;
+            },
+            _pollGamepad: function() {
+                const gamepads = navigator.getGamepads ? navigator.getGamepads() : [];
+                let foundX = 0;
+                let foundY = 0;
+                let found = false;
+
+                for (let i = 0; i < gamepads.length; i++) {
+                    const gp = gamepads[i];
+                    if (!gp || !gp.axes) continue;
+                    // Oculus Touch: thumbstick is typically axes[2] (X) and axes[3] (Y)
+                    // Also check axes[0]/[1] as fallback
+                    const axLen = gp.axes.length;
+                    if (axLen >= 4) {
+                        const sx = gp.axes[2];
+                        const sy = gp.axes[3];
+                        if (Math.abs(sx) > 0.05 || Math.abs(sy) > 0.05) {
+                            foundX = sx;
+                            foundY = sy;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found && axLen >= 2) {
+                        const sx = gp.axes[0];
+                        const sy = gp.axes[1];
+                        if (Math.abs(sx) > 0.05 || Math.abs(sy) > 0.05) {
+                            foundX = sx;
+                            foundY = sy;
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (found) {
+                    this.thumbX = foundX;
+                    this.thumbY = foundY;
+                } else {
+                    // Decay toward zero
+                    this.thumbX *= 0.85;
+                    this.thumbY *= 0.85;
+                }
+            },
+            tick: function(time, delta) {
+                if (!this.el.body) return;
+
+                this._pollGamepad();
+
+                const dz = this.data.deadzone;
+                const tx = Math.abs(this.thumbX) > dz ? this.thumbX : 0;
+                const ty = Math.abs(this.thumbY) > dz ? this.thumbY : 0;
+
+                if (Math.abs(tx) < 0.001 && Math.abs(ty) < 0.001) return;
+
+                // Get camera-relative directions
+                const camEl = this.cameraEl || this.el.sceneEl.camera?.el;
+                if (!camEl || !camEl.object3D) return;
+
+                const camWorldQuat = new THREE.Quaternion();
+                camEl.object3D.getWorldQuaternion(camWorldQuat);
+
+                const camForward = new THREE.Vector3(0, 0, -1).applyQuaternion(camWorldQuat);
+                const camRight = new THREE.Vector3(1, 0, 0).applyQuaternion(camWorldQuat);
+
+                // Project to horizontal
+                camForward.y = 0;
+                camForward.normalize();
+                camRight.y = 0;
+                camRight.normalize();
+
+                const forceDir = new THREE.Vector3()
+                    .addScaledVector(camForward, -ty) // thumbstick Y = forward
+                    .addScaledVector(camRight, tx); // thumbstick X = right
+
+                if (forceDir.lengthSq() < 0.001) return;
+                forceDir.normalize();
+
+                const strength = this.data.forceStrength * Math.sqrt(tx * tx + ty * ty);
+                const dt = Math.min(delta / 1000, 0.033);
+                const impulse = forceDir.multiplyScalar(strength * dt * 60);
+
+                try {
+                    this.el.body.applyImpulse(
+                        new CANNON.Vec3(impulse.x, impulse.y, impulse.z),
+                        new CANNON.Vec3(0, 0, 0), // Apply at center of mass
+                    );
+                } catch (e) {
+                    // Body not ready
+                }
+            },
+        });
+
+        // ─────────────────────────────────────
+        // SCENE INITIALIZATION
+        // ─────────────────────────────────────
+        document.addEventListener('DOMContentLoaded', function() {
+            // Hide loading indicator after scene loads
+            setTimeout(() => {
+                const loading = document.getElementById('loading');
+                if (loading) {
+                    loading.style.transition = 'opacity 0.8s ease-out';
+                    loading.style.opacity = '0';
+                    setTimeout(() => loading.remove(), 800);
+                }
+            }, 2000);
+        });
+    </script>
+
+    <!-- ═══════════════════════════════════════ -->
+    <!-- A-FRAME SCENE -->
+    <!-- ═══════════════════════════════════════ -->
+    <a-scene id="main-scene" physics="
+        gravity: 0 -9.8 0;
+        iterations: 10;
+        maxInterval: 0.016;
+        friction: 0.4;
+        restitution: 0.3;
+        debug: false;
+    " renderer="
+        antialias: false;
+        colorManagement: true;
+        physicallyCorrectLights: false;
+        maxPixelRatio: 1;
+        foveationLevel: 2;
+    " fog="type: exponential; color: #0a0a14; density: 0.012;"
+    vr-mode-ui="enabled: true;"
+    loading-screen="dotsColor: #ff2d95; backgroundColor: #0a0a0f;"
+    >
+
+    <!-- Assets -->
+    <a-assets timeout="8000">
+        <img id="grid-tex" src="" alt="" style="display:none;">
+    </a-assets>
+
+    <!-- ── Environment Lighting ── -->
+    <a-light type="ambient" color="#222233" intensity="0.6"></a-light>
+    <a-light type="directional" color="#ffffff" intensity="0.35" position="10 20 5"></a-light>
+    <a-light type="hemisphere" color="#334466" ground-color="#0a0a10" intensity="0.5"></a-light>
+
+    <!-- ── Ground Plane with Neon Purple Grid ── -->
+    <a-entity id="ground-plane"
+    static-body="shape: plane;"
+    geometry="primitive: plane; width: 40; height: 40;"
+    position="0 0 0"
+    rotation="-90 0 0"
+    material="src: #grid-tex; color: #b026ff; emissive: #330055; emissiveIntensity: 0.5; roughness: 0.6; metalness: 0.1; repeat: 8 8;"
+    ></a-entity>
+
+    <!-- ── Neon Orange Ramp 1 ── -->
+    <a-entity class="ramp"
+    static-body="shape: box;"
+    geometry="primitive: box; width: 5; height: 0.4; depth: 3;"
+    position="-4 1.2 -3"
+    rotation="15 10 0"
+    material="color: #ff6600; emissive: #ff3300; emissiveIntensity: 0.6; metalness: 0.2; roughness: 0.35;"
+    ></a-entity>
+
+    <!-- ── Neon Orange Ramp 2 ── -->
+    <a-entity class="ramp"
+    static-body="shape: box;"
+    geometry="primitive: box; width: 4; height: 0.35; depth: 3.5;"
+    position="5 1.5 2"
+    rotation="-12 -25 0"
+    material="color: #ff7700; emissive: #ff4400; emissiveIntensity: 0.55; metalness: 0.2; roughness: 0.35;"
+    ></a-entity>
+
+    <!-- ── Scattered Colorful Dynamic Cubes ── -->
+    <a-entity class="dynamic-cube" dynamic-body="shape: box; mass: 0.8;"
+    geometry="primitive: box; width: 0.7; height: 0.7; depth: 0.7;"
+    position="-2.5 2.5 -2"
+    material="color: #ff2d95; emissive: #cc0055; emissiveIntensity: 0.4; metalness: 0.3; roughness: 0.4;"
+    ></a-entity>
+    <a-entity class="dynamic-cube" dynamic-body="shape: box; mass: 0.8;"
+    geometry="primitive: box; width: 0.6; height: 0.6; depth: 0.6;"
+    position="3 2.0 1.5"
+    material="color: #00ffcc; emissive: #009977; emissiveIntensity: 0.4; metalness: 0.3; roughness: 0.4;"
+    ></a-entity>
+    <a-entity class="dynamic-cube" dynamic-body="shape: box; mass: 0.8;"
+    geometry="primitive: box; width: 0.75; height: 0.75; depth: 0.75;"
+    position="-1 3.0 3"
+    material="color: #ffcc00; emissive: #aa8800; emissiveIntensity: 0.5; metalness: 0.3; roughness: 0.4;"
+    ></a-entity>
+    <a-entity class="dynamic-cube" dynamic-body="shape: box; mass: 0.7;"
+    geometry="primitive: box; width: 0.55; height: 0.55; depth: 0.55;"
+    position="4 2.8 -2.5"
+    material="color: #00ff88; emissive: #008844; emissiveIntensity: 0.4; metalness: 0.3; roughness: 0.4;"
+    ></a-entity>
+    <a-entity class="dynamic-cube" dynamic-body="shape: box; mass: 0.9;"
+    geometry="primitive: box; width: 0.8; height: 0.8; depth: 0.8;"
+    position="0 2.2 -3.5"
+    material="color: #ff5500; emissive: #993300; emissiveIntensity: 0.5; metalness: 0.3; roughness: 0.4;"
+    ></a-entity>
+    <a-entity class="dynamic-cube" dynamic-body="shape: box; mass: 0.75;"
+    geometry="primitive: box; width: 0.65; height: 0.65; depth: 0.65;"
+    position="-3.5 2.6 1"
+    material="color: #cc44ff; emissive: #6600aa; emissiveIntensity: 0.45; metalness: 0.3; roughness: 0.4;"
+    ></a-entity>
+    <a-entity class="dynamic-cube" dynamic-body="shape: box; mass: 0.85;"
+    geometry="primitive: box; width: 0.7; height: 0.7; depth: 0.7;"
+    position="2 3.2 -1"
+    material="color: #ff6699; emissive: #992244; emissiveIntensity: 0.4; metalness: 0.3; roughness: 0.4;"
+    ></a-entity>
+    <a-entity class="dynamic-cube" dynamic-body="shape: box; mass: 0.7;"
+    geometry="primitive: box; width: 0.5; height: 0.5; depth: 0.5;"
+    position="-2 2.9 4"
+    material="color: #44ddff; emissive: #005577; emissiveIntensity: 0.4; metalness: 0.3; roughness: 0.4;"
+    ></a-entity>
+    <a-entity class="dynamic-cube" dynamic-body="shape: box; mass: 0.8;"
+    geometry="primitive: box; width: 0.7; height: 0.7; depth: 0.7;"
+    position="1.5 2.4 -4"
+    material="color: #ffaa00; emissive: #775500; emissiveIntensity: 0.5; metalness: 0.3; roughness: 0.4;"
+    ></a-entity>
+    <a-entity class="dynamic-cube" dynamic-body="shape: box; mass: 0.75;"
+    geometry="primitive: box; width: 0.6; height: 0.6; depth: 0.6;"
+    position="-4 3.1 -1.5"
+    material="color: #88ff44; emissive: #336600; emissiveIntensity: 0.4; metalness: 0.3; roughness: 0.4;"
+    ></a-entity>
+
+    <!-- ═══════════════════════════════════════ -->
+    <!-- ATRAXEEL ROBOT -->
+    <!-- ═══════════════════════════════════════ -->
+    <a-entity id="atraxeel-root"
+    dynamic-body="
+    shape: sphere;
+    sphereRadius: 2.7;
+    mass: 5;
+    linearDamping: 0.35;
+    angularDamping: 0.55;
+    restitution: 0.15;
+    friction: 0.5;
+    "
+    position="0 5.5 0"
+    atraxeel-builder
+    atraxeel-solver="legReach: 3.5; activeThreshold: 3.0; forceStrength: 16; dampingZone: 0.7; rayInterval: 1;"
+    presenter-control="forceStrength: 12; deadzone: 0.15;"
+    force-visualizer="poolSize: 14; fadeDuration: 200;"
+    ></a-entity>
+
+    <!-- ── Camera Rig ── -->
+    <a-entity id="camera-rig" position="0 1.6 8" rotation="0 0 0">
+        <a-camera id="main-camera"
+        camera="active: true;"
+        look-controls="pointerLockEnabled: false;"
+        wasd-controls="enabled: false;"
+        position="0 0 0"
+        ></a-camera>
+
+        <!-- Left Controller -->
+        <a-entity id="left-controller"
+        oculus-touch-controls="hand: left; modelStyle: transparent;"
+        vive-controls="hand: left;"
+        ></a-entity>
+
+        <!-- Right Controller -->
+        <a-entity id="right-controller"
+        oculus-touch-controls="hand: right; modelStyle: transparent;"
+        vive-controls="hand: right;"
+        ></a-entity>
+    </a-entity>
+
+    <!-- ── Subtle particle ambiance around the scene ── -->
+    <a-entity position="0 2 0">
+        <a-entity particle-system="
+        preset: dust;
+        particleCount: 60;
+        color: #334466,#556688;
+        size: 0.02;
+        maxAge: 4;
+        positionSpread: 12 6 12;
+        velocityValue: 0 0.3 0;
+        "></a-entity>
+    </a-entity>
+
+    </a-scene>
+
+    <!-- ── Post-load fix for wireframe/leg rotations ── -->
+    <script>
+        (function() {
+            // Apply quaternion rotations to wireframe edges and legs
+            // after A-Frame has fully initialized the object3D hierarchy
+            function fixRotations() {
+                const root = document.getElementById('atraxeel-root');
+                if (!root || !root.object3D) {
+                    setTimeout(fixRotations, 150);
+                    return;
+                }
+
+                // Fix wireframe group children
+                const wireframeGroup = document.getElementById('wireframe-group');
+                if (wireframeGroup && wireframeGroup.children) {
+                    for (let i = 0; i < wireframeGroup.children.length; i++) {
+                        const childEl = wireframeGroup.children[i];
+                        if (childEl._quatRotation && childEl.object3D && childEl.object3D.children.length > 0) {
+                            childEl.object3D.children[0].quaternion.copy(childEl._quatRotation);
+                        }
+                    }
+                }
+
+                // Fix leg group rotations
+                const legGroups = root.querySelectorAll('.leg-group');
+                legGroups.forEach(leg => {
+                    if (leg._quatRotation && leg.object3D) {
+                        leg.object3D.quaternion.copy(leg._quatRotation);
+                    }
+                });
+
+                // Apply grid texture to ground
+                const ground = document.getElementById('ground-plane');
+                if (ground && ground.components && ground.components.material && gridTexture) {
+                    try {
+                        ground.components.material.material.map = gridTexture;
+                        ground.components.material.material.needsUpdate = true;
+                        ground.components.material.material.color.set('#b026ff');
+                        ground.components.material.material.emissive.set('#330055');
+                    } catch (e) {
+                        // Material may not be ready; retry
+                        setTimeout(() => {
+                            try {
+                                ground.components.material.material.map = gridTexture;
+                                ground.components.material.material.needsUpdate = true;
+                            } catch (e2) { /* silent */ }
+                        }, 500);
+                    }
+                }
+            }
+
+            // Run after scene settles
+            setTimeout(fixRotations, 300);
+            setTimeout(fixRotations, 800);
+            setTimeout(fixRotations, 1500);
+
+            // Also handle VR entry to ensure proper rendering scale
+            const scene = document.querySelector('a-scene');
+            if (scene) {
+                scene.addEventListener('enter-vr', function() {
+                    // Optimize for Quest 1: reduce render scale slightly
+                    if (scene.renderer && scene.renderer.xr) {
+                        try {
+                            const session = scene.renderer.xr.getSession();
+                            if (session && session.updateRenderState) {
+                                // Quest 1 benefits from slight undersampling
+                                scene.renderer.setPixelRatio(0.85);
+                            }
+                        } catch (e) { /* Not in XR session yet */ }
+                    }
+                    setTimeout(fixRotations, 200);
+                });
+
+                scene.addEventListener('loaded', function() {
+                    setTimeout(fixRotations, 400);
+                });
+            }
+        })();
+    </script>
+</body>
+</html>
